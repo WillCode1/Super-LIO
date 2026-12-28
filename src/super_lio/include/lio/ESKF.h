@@ -23,6 +23,7 @@ public:
 
   struct Options {
     Options(){}
+    bool localization = false;
     int num_iterations_ = 3;
     double quit_eps_ = 1e-6;
 
@@ -56,6 +57,12 @@ public:
 
   using ObsFunc = std::function<void(const KFState& kf_state, BASIC::M6& HT_Vinv_H, BASIC::V6& HT_Vinv_r)>;
   bool UpdateObserve(ObsFunc obs);
+  bool IsLocalization() const { return options_.localization; }
+  bool Finite() const {
+    return R_.R_.allFinite() && p_.allFinite() && v_.allFinite() && bg_.allFinite() &&
+           ba_.allFinite() && g_.allFinite() && P_.allFinite() && std::isfinite(current_time_);
+  }
+  static constexpr double max_imu_dt = 0.05;
 
   double GetTime() const { return current_time_; }
 

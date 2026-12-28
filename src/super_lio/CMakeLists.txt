@@ -23,24 +23,19 @@ if(N LESS 1)
 endif()
 if(N GREATER 8)
   set(MP_PROC_NUM 4)
-  set(BNB_PROC_NUM 6)
 elseif(N GREATER 6)
   set(MP_PROC_NUM 3)
-  set(BNB_PROC_NUM 4)
 elseif(N GREATER 1)
   set(MP_PROC_NUM 2)
-  set(BNB_PROC_NUM 2)
 else()
   set(MP_PROC_NUM 1)
-  set(BNB_PROC_NUM 1)
 endif()
 add_definitions(-DMP_PROC_NUM=${MP_PROC_NUM})
-add_definitions(-DBNB_PROC_NUM=${BNB_PROC_NUM})
 
 find_package(OpenMP REQUIRED)
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${OpenMP_CXX_FLAGS}")
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${OpenMP_C_FLAGS}")
-message(STATUS "[super_lio] cores=${N} MP_PROC_NUM=${MP_PROC_NUM} BNB_PROC_NUM=${BNB_PROC_NUM} OpenMP_CXX_FLAGS='${OpenMP_CXX_FLAGS}'")
+message(STATUS "[super_lio] cores=${N} MP_PROC_NUM=${MP_PROC_NUM} OpenMP_CXX_FLAGS='${OpenMP_CXX_FLAGS}'")
 
 set(BUILD_CUDA ON)
 if (BUILD_CUDA)
@@ -153,6 +148,26 @@ target_link_libraries(relocation_node
   Boost::filesystem
   ${cpp_typesupport_target}
 )
+
+# ROS overlays may export an incompatible GTSAM with the same SONAME.
+# Give only these nodes a private RPATH ahead of LD_LIBRARY_PATH.
+get_target_property(gtsam_type gtsam TYPE)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND gtsam_type STREQUAL "SHARED_LIBRARY")
+  set(gtsam_runtime "${CMAKE_CURRENT_BINARY_DIR}/gtsam_runtime")
+  add_custom_target(super_lio_gtsam_runtime
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${gtsam_runtime}"
+    COMMAND ${CMAKE_COMMAND} -E create_symlink
+      "$<TARGET_FILE:gtsam>" "${gtsam_runtime}/$<TARGET_SONAME_FILE_NAME:gtsam>"
+    VERBATIM)
+  foreach(node relocation_node super_lio_node)
+    add_dependencies(${node} super_lio_gtsam_runtime)
+    set_target_properties(${node} PROPERTIES
+      LINK_FLAGS "-Wl,--disable-new-dtags"
+      BUILD_RPATH "${gtsam_runtime}"
+      INSTALL_RPATH "$ORIGIN/gtsam_runtime")
+  endforeach()
+  install(DIRECTORY "${gtsam_runtime}" DESTINATION lib/${PROJECT_NAME})
+endif()
 
 add_executable(status_switch src/apps/status_switch.cpp)
 ament_target_dependencies(status_switch rclcpp std_msgs)

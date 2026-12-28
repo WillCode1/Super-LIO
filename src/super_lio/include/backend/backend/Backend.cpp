@@ -37,38 +37,29 @@ bool Backend::init_localization_mode()
     if (access(globalmap_path.c_str(), F_OK) != 0)
     {
         LOG_ERROR("File not exist! Please check the \"globalmap_path\".");
-        std::exit(100);
+        return false;
     }
 
     Timer2 timer;
     global_map.reset(new PointCloudType());
-    pcl::io::loadPCDFile(globalmap_path, *global_map);
-    if (global_map->points.size() < 5000)
+    if (pcl::io::loadPCDFile(globalmap_path, *global_map) < 0 || global_map->empty())
     {
-        LOG_WARN("Too few point clouds! Please check the map file.");
-        // std::exit(100);
+        LOG_ERROR("Cannot load global map: %s", globalmap_path.c_str());
+        return false;
     }
-    LOG_WARN("Load pcd successfully! There are %lu points in map. Cost time %fms.", global_map->points.size(), timer.elapsedLast());
-
-    pcl::io::loadPCDFile(trajectory_path, *relocalization->trajectory_poses);
-    if (relocalization->trajectory_poses->points.size() < 10)
+    LOG_WARN("Loaded %lu map points in %.2f ms", global_map->size(), timer.elapsedLast());
+    if (relocalization->algorithm_type == "scan_context" &&
+        (!fs::exists(trajectory_path) ||
+         pcl::io::loadPCDFile(trajectory_path, *relocalization->trajectory_poses) < 0 ||
+         relocalization->trajectory_poses->empty() || !relocalization->load_keyframe_descriptor(scd_path)))
     {
-        LOG_ERROR("Too few point clouds! Please check the trajectory file.");
-        std::exit(100);
-    }
-    LOG_WARN("Load trajectory poses successfully! There are %lu poses.", relocalization->trajectory_poses->points.size());
-
-    if (relocalization->algorithm_type == "scan_context" && !relocalization->load_keyframe_descriptor(scd_path))
-    {
+        LOG_WARN("Scan Context trajectory/descriptors unavailable; waiting for /initialpose.");
         relocalization->algorithm_type = "manually_set";
-        LOG_ERROR("Load keyframe descriptor failed, set algorithm_type to manually_set!");
     }
-    else
-        LOG_WARN("Load keyframe descriptor successfully! There are %lu descriptors.", relocalization->sc_manager->polarcontexts_.size());
 
     if (!relocalization->load_prior_map(global_map))
     {
-        std::exit(100);
+        return false;
     }
     relocalization_ready = true;
 
@@ -360,10 +351,9 @@ PointCloudType::Ptr Backend::get_submap_visual(float globalMapVisualizationSearc
 bool Backend::run_relocalization(PointCloudType::Ptr scan, const double &lidar_beg_time, Eigen::Matrix4d &imu_pose)
 {
     run_relocalization_thread = true;
-    if (relocalization->run(scan, imu_pose, lidar_beg_time))
-        return true;
+    const bool ok = relocalization->run(scan, imu_pose, lidar_beg_time);
     run_relocalization_thread = false;
-    return false;
+    return ok;
 }
 
 void Backend::load_keyframe(const std::string &keyframe_path, PointCloudType::Ptr keyframe_pc,

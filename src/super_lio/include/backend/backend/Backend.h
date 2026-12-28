@@ -89,6 +89,6 @@ public:
     /*** relocalization ***/
     BBS3DOptions bbs3d_option;              // filled by ROSWrapper::load_backend_param()
     bool voxelmap_auto_build = true;        // build voxelmaps_coords/ on the fly when missing
-    bool relocalization_ready = false;      // true once the prior map / BnB / NDT / GICP are loaded
+    bool relocalization_ready = false;      // true once the prior map / NDT / GICP are loaded
     PointCloudType::Ptr global_map;         // prior map loaded by init_localization_mode()
 };

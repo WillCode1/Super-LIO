@@ -1,7 +1,5 @@
 
 #include "ros/ROSWrapper.h"
-#include "geometry_msgs/msg/pose_with_covariance_stamped.hpp"
-#include "std_msgs/msg/string.hpp"
 
 #include <chrono>
 
@@ -9,14 +7,11 @@ bool showOptimizedPose = true;
 double globalMapVisualizationSearchRadius = 1000;
 double globalMapVisualizationPoseDensity = 10;
 double globalMapVisualizationLeafSize = 1;
-std::thread visualizeMapThread;
 extern Backend backend;
 bool save_globalmap_en = false;
 bool save_pgm = false;
 double pgm_resolution;
 float min_z, max_z;
-rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubGlobalmap;
-rclcpp::Subscription<std_msgs::msg::String>::SharedPtr key_sub;
 
 void publish_cloud(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr &pubCloud,
                    PointCloudType::Ptr cloud, const std::string &frame_id)
@@ -28,11 +23,12 @@ void publish_cloud(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr &
   pubCloud->publish(cloud_msg);
 }
 
-void visualize_globalmap_thread(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubGlobalmap)
+void visualize_globalmap_thread(std::stop_token stop, rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubGlobalmap)
 {
-  while (rclcpp::ok())
+  while (rclcpp::ok() && !stop.stop_requested())
   {
     this_thread::sleep_for(std::chrono::seconds(1));
+    if (!rclcpp::ok() || stop.stop_requested()) break;
     auto submap_visual = backend.get_submap_visual(globalMapVisualizationSearchRadius,
                                                    globalMapVisualizationPoseDensity,
                                                    globalMapVisualizationLeafSize,
@@ -43,7 +39,7 @@ void visualize_globalmap_thread(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>
   }
 }
 
-void keyCallback(const std_msgs::msg::String::ConstPtr &msg)
+void keyCallback(const std_msgs::msg::String::ConstSharedPtr &msg)
 {
   if (msg->data.empty())
     return;
@@ -391,9 +387,7 @@ void ROSWrapper::setupIO(){
 
   pub_path2_ = this->create_publisher<nav_msgs::msg::Path>("/path", 10);
   pub_loopConstraint_edge_ = this->create_publisher<visualization_msgs::msg::MarkerArray>("/loop_constraint_edge", 10);
-  pubGlobalmap = this->create_publisher<sensor_msgs::msg::PointCloud2>("/map_global", 1);
-  visualizeMapThread = std::thread(&visualize_globalmap_thread, pubGlobalmap);
-  key_sub = this->create_subscription<std_msgs::msg::String>("/key_input", 10, keyCallback);
+  key_sub_ = this->create_subscription<std_msgs::msg::String>("/key_input", 10, keyCallback);
 }
 
 
@@ -407,6 +401,8 @@ void ROSWrapper::imuHandler(const sensor_msgs::msg::Imu::SharedPtr msg){
                  msg->angular_velocity.y,
                  msg->angular_velocity.z);
 
+  if (initial_pose_sub_ && (!std::isfinite(data.secs) || !data.acc.allFinite() || !data.gyr.allFinite()))
+    return;
   if (data.secs < last_timestamp_imu_) {
     LOG(WARNING) << "imu loop back, clear buffer";
     imu_buffer_.clear();
@@ -885,11 +881,11 @@ void ROSWrapper::set_global_map(const BASIC::CloudPtr& global_map){
   pcl::toROSMsg(*global_map, global_map_msg_);
   global_map_msg_.header.frame_id = "world";
 
-  static auto global_map_pub =
+  global_map_pub_ =
     this->create_publisher<sensor_msgs::msg::PointCloud2>(
           "/lio/global_map", 10);
 
-  static auto global_map_timer =
+  global_map_timer_ =
     this->create_wall_timer(
       std::chrono::seconds(1),
       [this]() {
@@ -907,56 +903,22 @@ void ROSWrapper::set_global_map(const BASIC::CloudPtr& global_map){
           publish_interval = 10;
         }
         global_map_msg_.header.stamp = this->now();
-        global_map_pub->publish(global_map_msg_);
+        global_map_pub_->publish(global_map_msg_);
       });
 }
 
 
-void ROSWrapper::set_initial_data(bool& flg_get_init_guess, bool flg_finish_init)
+void ROSWrapper::set_initial_data()
 {
-  static auto init_pose_sub =
-    this->create_subscription<geometry_msgs::msg::PoseWithCovarianceStamped>(
-        "/initialpose", 1,
-        [this, &flg_get_init_guess](
-          const geometry_msgs::msg::PoseWithCovarianceStamped::SharedPtr msg) 
-        {
-          const auto &pos = msg->pose.pose.position;
-          const auto &ori = msg->pose.pose.orientation;
-
-          // Full 6-DoF: z is no longer hard-coded and roll/pitch are preserved.
-          V3 init_translation(pos.x, pos.y, pos.z);
-          Quat init_rotation(ori.w, ori.x, ori.y, ori.z);
-
-          flg_get_init_guess = true;
-
-          // Feed the backend relocalization pipeline as the highest-priority source.
-          {
-            // Relocalization::set_init_pose() and BnB operate in RADIANS
-            // (lidar_extrinsic is also stored in radians), so keep rpy in radians here.
-            const V3 rpy = EigenMath::RotationMatrix2RPY(init_rotation.toRotationMatrix());  // roll, pitch, yaw
-            Pose manual_pose;  // imu pose, radians, consumed by Relocalization::set_init_pose()
-            manual_pose.x = pos.x;
-            manual_pose.y = pos.y;
-            manual_pose.z = pos.z;
-            manual_pose.roll = rpy(0);
-            manual_pose.pitch = rpy(1);
-            manual_pose.yaw = rpy(2);
-            // Queue only: applying it runs on the relocalization owner thread so it
-            // can never race an in-flight background search (and never blocks here).
-            backend.relocalization->request_manual_pose(manual_pose);
-          }
-
-          LOG(INFO) << YELLOW
-                  << " ---> GET Initial guess: "
-                  << init_translation.transpose()
-                  << " rpy(deg): "
-                  << RAD2DEG(EigenMath::RotationMatrix2RPY(init_rotation.toRotationMatrix())).transpose()
-                  << RESET;
-        });
-
-  if (flg_finish_init) {
-    init_pose_sub.reset();
-  }
+  initial_pose_sub_ = create_subscription<geometry_msgs::msg::PoseWithCovarianceStamped>(
+      "/initialpose", 1, [](const geometry_msgs::msg::PoseWithCovarianceStamped::SharedPtr msg) {
+        const auto &pos = msg->pose.pose.position;
+        const auto &ori = msg->pose.pose.orientation;
+        QD rotation(ori.w, ori.x, ori.y, ori.z);
+        if (!std::isfinite(rotation.norm()) || rotation.norm() < 1e-8) return;
+        const V3D rpy = EigenMath::RotationMatrix2RPY(rotation.normalized().toRotationMatrix());
+        backend.relocalization->request_manual_pose(V3D(pos.x, pos.y, pos.z), rpy.z());
+      });
 }
 
 void ROSWrapper::set_gnss_data()
@@ -967,25 +929,21 @@ void ROSWrapper::set_gnss_data()
   }
 
   if (!sub_gnss_) {
-    // The relocalization pipeline is compiled with `gnss_with_direction`, so the
-    // prior must carry an orientation and be expressed in the map frame. That is
-    // nav_msgs/Odometry, not a raw NavSatFix (lat/lon/alt would be fed as metres).
-    sub_gnss_ = this->create_subscription<nav_msgs::msg::Odometry>(
-        gnss_topic_, 10,
-        [](const nav_msgs::msg::Odometry::SharedPtr msg) {
+    // Position in map metres, not geographic coordinates.
+    sub_gnss_ = create_subscription<nav_msgs::msg::Odometry>(
+        gnss_topic_, 10, [this](const nav_msgs::msg::Odometry::SharedPtr msg) {
           const auto &pos = msg->pose.pose.position;
           const auto &ori = msg->pose.pose.orientation;
-          const double stamp = msg->header.stamp.sec + msg->header.stamp.nanosec * 1.0e-9;
-          std::lock_guard<std::mutex> lock(backend.relocalization->gnss_mutex);
-          backend.relocalization->gnss_pose =
-              GnssPose(stamp, V3D(pos.x, pos.y, pos.z), QD(ori.w, ori.x, ori.y, ori.z));
+          const QD q = gnss_has_heading_ ? QD(ori.w, ori.x, ori.y, ori.z) : QD::Identity();
+          backend.relocalization->set_gnss_pose(
+              GnssPose(stampToSec(msg->header.stamp), V3D(pos.x, pos.y, pos.z), q), gnss_has_heading_);
         });
     LOG(INFO) << YELLOW << " ---> GNSS prior enabled, topic: " << gnss_topic_
               << " (expects nav_msgs/Odometry in the map frame)" << RESET;
   }
 }
 
-void ROSWrapper::load_backend_param(Backend &backend)
+void ROSWrapper::load_backend_param(Backend &backend, bool localization_only)
 {
   vector<double> extrinT;
   vector<double> extrinR;
@@ -1036,9 +994,9 @@ void ROSWrapper::load_backend_param(Backend &backend)
   this->declare_parameter("relocalization.algorithm_type", std::string("bbs3d"));
   this->declare_parameter("relocalization.use_gnss", false);
   this->declare_parameter("relocalization.gnss_topic", std::string("/gnss/odom"));
-  this->declare_parameter("relocalization.voxelmap_auto_build", true);
 
   // ---- BBS3D (global search, CPU/OpenMP) ----
+  this->declare_parameter("bbs3d.voxelmap_auto_build", true);
   this->declare_parameter("bbs3d.min_level_res", 0.5);
   this->declare_parameter("bbs3d.max_level", 6);
   this->declare_parameter("bbs3d.min_rpy", vector<double>{-0.1, -0.1, 0.0});
@@ -1052,19 +1010,13 @@ void ROSWrapper::load_backend_param(Backend &backend)
   this->declare_parameter("bbs3d.timeout_msec", 0);
   this->declare_parameter("bbs3d.use_gicp", false);
 
-  // ---- BnB3D window refinement ----
-  this->declare_parameter("bnb3d.linear_xy_window_size", 8.0);
-  this->declare_parameter("bnb3d.linear_z_window_size", 0.5);
-  this->declare_parameter("bnb3d.angular_search_window", 30.0);  // degree
-  this->declare_parameter("bnb3d.pc_resolutions", vector<double>{0.3, 0.5, 0.8});
-  this->declare_parameter("bnb3d.bnb_depth", 3);
-  this->declare_parameter("bnb3d.min_score", 0.1);
-  this->declare_parameter("bnb3d.enough_score", 0.8);
-  this->declare_parameter("bnb3d.min_xy_resolution", 0.2);
-  this->declare_parameter("bnb3d.min_z_resolution", 0.1);
-  this->declare_parameter("bnb3d.min_angular_resolution", 5.0);  // degree
-  this->declare_parameter("bnb3d.filter_size_scan", 2.0);
-  this->declare_parameter("bnb3d.debug_mode", false);
+  this->declare_parameter("relocalization.manual_search_x", 10.0);
+  this->declare_parameter("relocalization.manual_search_y", 10.0);
+  this->declare_parameter("relocalization.manual_search_yaw_deg", 60.0);
+  this->declare_parameter("relocalization.manual_initial_z", -14.0);
+  this->declare_parameter("relocalization.ndt_min_confidence", 1.8);
+  this->declare_parameter("relocalization.accumulate_frames", 10);
+  this->declare_parameter("relocalization.gnss_has_heading", true);
 
   // ---- NDT / GICP fine alignment ----
   this->declare_parameter("ndt.step_size", 0.1);
@@ -1145,46 +1097,25 @@ void ROSWrapper::load_backend_param(Backend &backend)
   // ---------------------------------------------------------------- relocalization
   bool system_mode = true;
   this->get_parameter("official.system_mode", system_mode);
+  // Never recreate mapping directories when the localization executable is
+  // launched with only a robot YAML, even if system_mode defaults to true.
+  if (localization_only) system_mode = false;
   this->get_parameter("relocalization.algorithm_type", backend.relocalization->algorithm_type);
   this->get_parameter("relocalization.use_gnss", use_gnss_);
   this->get_parameter("relocalization.gnss_topic", gnss_topic_);
-  this->get_parameter("relocalization.voxelmap_auto_build", backend.voxelmap_auto_build);
-  backend.relocalization->gnss_enable = use_gnss_;
-
-  // lidar extrinsic for relocalization: reuse the already-parsed g_lidar_imu (T_imu<-lidar)
   {
-    const M3D R_lidar_d = g_lidar_imu.R_.matrix().cast<double>();
-    const V3D rpy = EigenMath::RotationMatrix2RPY(R_lidar_d);
-    Pose lidar_extrinsic;
-    lidar_extrinsic.x = g_lidar_imu.t_.x();
-    lidar_extrinsic.y = g_lidar_imu.t_.y();
-    lidar_extrinsic.z = g_lidar_imu.t_.z();
-    lidar_extrinsic.roll = RAD2DEG(rpy.x());
-    lidar_extrinsic.pitch = RAD2DEG(rpy.y());
-    lidar_extrinsic.yaw = RAD2DEG(rpy.z());
-
-    BnbOptions match_option;
-    this->get_parameter("bnb3d.linear_xy_window_size", match_option.linear_xy_window_size);
-    this->get_parameter("bnb3d.linear_z_window_size", match_option.linear_z_window_size);
-    this->get_parameter("bnb3d.angular_search_window", match_option.angular_search_window);
-    this->get_parameter("bnb3d.pc_resolutions", match_option.pc_resolutions);
-    this->get_parameter("bnb3d.bnb_depth", match_option.bnb_depth);
-    this->get_parameter("bnb3d.min_score", match_option.min_score);
-    this->get_parameter("bnb3d.enough_score", match_option.enough_score);
-    this->get_parameter("bnb3d.min_xy_resolution", match_option.min_xy_resolution);
-    this->get_parameter("bnb3d.min_z_resolution", match_option.min_z_resolution);
-    this->get_parameter("bnb3d.min_angular_resolution", match_option.min_angular_resolution);
-    this->get_parameter("bnb3d.filter_size_scan", match_option.filter_size_scan);
-    this->get_parameter("bnb3d.debug_mode", match_option.debug_mode);
-    // bnb3d.h asserts pc_resolutions.size() >= bnb_depth; clamp instead of aborting.
-    if (match_option.pc_resolutions.size() < static_cast<size_t>(match_option.bnb_depth))
-    {
-      LOG(ERROR) << YELLOW << " ---> bnb3d.pc_resolutions.size() ("
-                 << match_option.pc_resolutions.size() << ") < bnb3d.bnb_depth ("
-                 << match_option.bnb_depth << "), clamping bnb_depth." << RESET;
-      match_option.bnb_depth = static_cast<int>(match_option.pc_resolutions.size());
-    }
-    backend.relocalization->set_bnb3d_param(match_option, lidar_extrinsic);
+    auto &reloc = *backend.relocalization;
+    reloc.set_lidar_extrinsic(g_lidar_imu.t_.cast<double>(), g_lidar_imu.R_.matrix().cast<double>());
+    reloc.set_extrinsic(extrinT_eigen, extrinR_eigen);
+    this->get_parameter("relocalization.manual_search_x", reloc.manual_options.search_x);
+    this->get_parameter("relocalization.manual_search_y", reloc.manual_options.search_y);
+    this->get_parameter("relocalization.manual_search_yaw_deg", reloc.manual_options.search_yaw_deg);
+    this->get_parameter("relocalization.manual_initial_z", reloc.manual_initial_z);
+    this->get_parameter("relocalization.ndt_min_confidence", reloc.ndt_min_confidence);
+    this->get_parameter("relocalization.accumulate_frames", reloc.accumulate_frames);
+    this->get_parameter("relocalization.gnss_has_heading", gnss_has_heading_);
+    if (!system_mode && (reloc.accumulate_frames < 1 || reloc.accumulate_frames > 100))
+      throw std::invalid_argument("relocalization.accumulate_frames must be in [1, 100]");
 
     double ndt_step = 0.1, ndt_res = 1.0;
     this->get_parameter("ndt.step_size", ndt_step);
@@ -1206,6 +1137,7 @@ void ROSWrapper::load_backend_param(Backend &backend)
   }
 
   // ---------------------------------------------------------------- 3D-BBS options
+  this->get_parameter("bbs3d.voxelmap_auto_build", backend.voxelmap_auto_build);
   this->get_parameter("bbs3d.min_level_res", backend.bbs3d_option.min_level_res);
   this->get_parameter("bbs3d.max_level", backend.bbs3d_option.max_level);
   this->get_parameter("bbs3d.min_rpy", backend.bbs3d_option.min_rpy);
@@ -1230,12 +1162,13 @@ void ROSWrapper::load_backend_param(Backend &backend)
             << ", threads=" << backend.bbs3d_option.num_threads
             << ", scan_range=[" << backend.bbs3d_option.min_scan_range << ", "
             << backend.bbs3d_option.max_scan_range << "])"
-            << " bnb3d(min_score=" << backend.relocalization->bnb_option.min_score
-            << ", enough_score=" << backend.relocalization->bnb_option.enough_score << ")"
             << RESET;
 
-  if (system_mode)
+  if (system_mode) {
     backend.init_system_mode();
+    auto pub = this->create_publisher<sensor_msgs::msg::PointCloud2>("/map_global", 1);
+    visualize_map_thread_ = std::jthread(&visualize_globalmap_thread, pub);
+  }
   else
     LOG(WARNING) << YELLOW << " ---> Localization mode: init_system_mode() skipped." << RESET;
 

@@ -138,6 +138,8 @@ bool ESKF::Predict(const IMUData& imu, DynamicState& state_imu, DynamicState& st
     return false;
   }
 
+  if (IsLocalization() && (!std::isfinite(imu.secs) || !imu.acc.allFinite() || !imu.gyr.allFinite()))
+    return false;
   /// first time predict
   if(forward_time_ < 0){
     forward_time_ = imu.secs;
@@ -147,6 +149,11 @@ bool ESKF::Predict(const IMUData& imu, DynamicState& state_imu, DynamicState& st
 
   double dt = imu.secs - forward_time_;
 
+  if (IsLocalization() && !(dt > 0 && dt <= max_imu_dt)) {
+    forward_time_ = imu.secs;
+    forward_last_imu_ = imu;
+    return false;
+  }
   if(dt < 0 || dt > 0.2){
     return false;
   }
@@ -186,6 +193,15 @@ bool ESKF::Predict(const IMUData& imu, DynamicState& state_imu, DynamicState& st
 
 bool ESKF::Predict(const IMUData& imu) {
 
+  if (IsLocalization()) {
+    if (!std::isfinite(imu.secs) || !imu.acc.allFinite() || !imu.gyr.allFinite()) return false;
+    const double gap = imu.secs - last_imu_time_;
+    if (last_imu_time_ < 0 || !(gap > 0 && gap <= max_imu_dt)) {
+      current_time_ = last_imu_time_ = imu.secs;
+      last_imu_ = imu;
+      return false;
+    }
+  }
   if(last_imu_time_ < 0){
     last_imu_time_ = imu.secs;
     last_imu_ = imu;
@@ -210,6 +226,11 @@ bool ESKF::Predict(const IMUData& imu) {
     dt = imu.secs - last_imu_time_;
   }
 
+  if (IsLocalization() && !(dt > 0 && dt <= max_imu_dt)) {
+    last_imu_time_ = imu.secs;
+    last_imu_ = imu;
+    return false;
+  }
   V3 acc = 0.5 * (imu.acc + last_imu_.acc);
   acc = imu_scale_ * acc;
   acc = acc - ba_;
@@ -274,6 +295,9 @@ bool ESKF::UpdateObserve(ESKF::ObsFunc obs) {
     }
 
     obs(GetKFState(), HTVH, HTVr);
+    // An empty normal equation gives a zero update, not a converged match.
+    if (IsLocalization() && (!HTVH.allFinite() || !HTVr.allFinite() || HTVH.isZero()))
+      return false;
 
     V18 dx_prior = V18::Zero();
     dx_prior.template block<3,1>(0,0)  = (R_pred.inverse() * R_).log_vee();
@@ -310,7 +334,9 @@ bool ESKF::UpdateObserve(ESKF::ObsFunc obs) {
     // dx = K_h + (K_x - I) * dx_prior
     dx_ = Qk * b + (K_x - M18::Identity()) * dx_prior;
 
+    if (IsLocalization() && !dx_.allFinite()) return false;
     Update();
+    if (IsLocalization() && !Finite()) return false;
 
     if (dx_.lpNorm<Eigen::Infinity>() < options_.quit_eps_ && iter > 0) {
       break;

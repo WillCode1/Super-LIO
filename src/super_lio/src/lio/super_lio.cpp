@@ -201,12 +201,14 @@ void SuperLIO::stateProcess(){
     time_record_.Evaluate([this](){Propagation_Undistort();}, "[Undistort]");
     time_record_.Evaluate([this]() { DownSample(); }, "[DownSample]");
     time_record_.Evaluate([this]() { Observe(); }, "[Observe]");
+    if (!AcceptObservation()) return;
     if (!RunBackend())
       time_record_.Evaluate([this]() { UpdateMap(); }, "[UpdateMap]");
   }else{
     Propagation_Undistort();
     DownSample();
     Observe();
+    if (!AcceptObservation()) return;
     if (!RunBackend())
       UpdateMap();
   }
@@ -366,13 +368,21 @@ inline double get_cpu_time_seconds() {
 
 void SuperLIO::Propagation_Undistort(){
   propagate_states_.clear();
-  propagate_states_.emplace_back(kf_->GetDynamicState());
+  if (!kf_->IsLocalization() || kf_->GetTime() >= 0)
+    propagate_states_.emplace_back(kf_->GetDynamicState());
   kf_->SetObsTime(measures_.lidar.end_time);
   for (auto &imu : measures_.imu) {
     kf_->Predict(imu);
-    propagate_states_.emplace_back(kf_->GetDynamicState());
+    if (!kf_->IsLocalization() || (kf_->GetTime() >= 0 &&
+        (propagate_states_.empty() || kf_->GetTime() > propagate_states_.back().time)))
+      propagate_states_.emplace_back(kf_->GetDynamicState());
   }
 
+  // Never voxelize a cloud transformed with a non-finite prediction.
+  if (kf_->IsLocalization() && !kf_->Finite()) {
+    scan_undistort_full_->clear();
+    return;
+  }
   static const M3 TLI_R = g_lidar_imu.R_;
   static const V3 TLI_t = g_lidar_imu.t_;
   const SE3 T_end = kf_->GetSE3();
@@ -393,7 +403,8 @@ void SuperLIO::Propagation_Undistort(){
       const auto& pt = raw_pc->points[idx];
       pt_full.intensity = pt.intensity;
       double query_time = start_time + pt.offset_time;
-      if (query_time > propagate_states_.back().time) {
+      if (propagate_states_.empty() || query_time > propagate_states_.back().time ||
+          (kf_->IsLocalization() && query_time <= propagate_states_.front().time)) {
         V3 raw(pt.x, pt.y, pt.z);
         V3 eigen_point = TLI_R * raw + TLI_t;
         pt_full.x = eigen_point[0];
@@ -402,7 +413,7 @@ void SuperLIO::Propagation_Undistort(){
         continue;
       }
       auto match_iter = propagate_states_.begin();
-      for (auto iter = propagate_states_.begin(); iter != propagate_states_.end(); ++iter) {
+      for (auto iter = propagate_states_.begin(); std::next(iter) != propagate_states_.end(); ++iter) {
         auto next_iter = std::next(iter);
         if (iter->time < query_time && next_iter->time >= query_time) {
           match_iter = iter;
@@ -411,6 +422,11 @@ void SuperLIO::Propagation_Undistort(){
       }
       auto match_iter_n = std::next(match_iter);
       double dt = match_iter_n->time - match_iter->time;
+      if (kf_->IsLocalization() && !(dt > 0 && dt <= ESKF::max_imu_dt)) {
+        const V3 raw = TLI_R * V3(pt.x, pt.y, pt.z) + TLI_t;
+        pt_full.getVector3fMap() = raw.cast<float>();
+        continue;
+      }
       double tau = query_time - match_iter->time;
       double s   = tau / dt;
       R_h = match_iter->R;
@@ -446,6 +462,7 @@ void SuperLIO::DownSample(){
 
 
 struct ThreadACC{
+  std::size_t matches = 0;
   M6d HTVH = M6d::Zero();
   V6d HTVr = V6d::Zero();
   ThreadACC(): HTVH(M6d::Zero()), HTVr(V6d::Zero()) {}
@@ -453,8 +470,12 @@ struct ThreadACC{
 
 
 void SuperLIO::Observe(){
+  observation_ok_ = false;
+  matched_points_ = 0;
   size_t ptsize = ds_undistort_->size();
   
+  if (kf_->IsLocalization() && (!ptsize || ptsize > std::size(effect_mask_) ||
+      !kf_->Finite() || kf_->GetTime() < 0)) return;
   static std::vector<float> _lengths;
   points_body_v3_.resize(ptsize);
   _lengths.resize(ptsize);
@@ -471,7 +492,7 @@ void SuperLIO::Observe(){
   ivox_->reset_max_group();
   int iter_num = 0;
 
-  kf_->UpdateObserve([&, this](const ESKF::KFState &kf_state, M6 &HTVH, V6 &HTVr) {
+  observation_ok_ = kf_->UpdateObserve([&, this](const ESKF::KFState &kf_state, M6 &HTVH, V6 &HTVr) {
     const SE3 pose = kf_state.pose;
     const bool need_converge = kf_state.need_converge;
     const M3d R_transpose = (pose.R_.transpose()).cast<double>();
@@ -515,6 +536,7 @@ void SuperLIO::Observe(){
             J.head<3>() = point_body_d.cross(nb);
             J.tail<3>() = normvec;
       
+            ++local_acc.matches;
             local_acc.HTVH += J * 1000 * J.transpose();
             local_acc.HTVr -= J * 1000 * error;
           }
@@ -523,7 +545,11 @@ void SuperLIO::Observe(){
 
     M6d sum_HTVH = M6d::Zero();
     V6d sum_HTVr = V6d::Zero();
+    // Each iteration builds a fresh system. Keep only its actual contributors,
+    // not the larger set of points that merely passed the KNN search.
+    matched_points_ = 0;
     for(const auto& local_acc : tls_acc){
+      matched_points_ += local_acc.matches;
       sum_HTVH += local_acc.HTVH;
       sum_HTVr += local_acc.HTVr;
     }

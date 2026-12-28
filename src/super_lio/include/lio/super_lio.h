@@ -46,6 +46,7 @@ protected:
   void Propagation_Undistort();
   void DownSample();
   void Observe();
+  virtual bool AcceptObservation() { return true; }
   virtual bool RunBackend();
   virtual void UpdateMap();
   virtual void Output();
@@ -72,6 +73,8 @@ protected:
   BASIC::SE3 sys_init_pose_;
   BASIC::SE3 last_pose_;
 
+  bool observation_ok_ = false;
+  std::size_t matched_points_ = 0;
   std::size_t effect_knn_num_ = 0;
   BASIC::VV3 points_world_v3_, points_body_v3_;
   alignas(64) bool effect_mask_[20000] = {false};

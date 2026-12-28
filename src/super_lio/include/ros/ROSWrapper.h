@@ -3,6 +3,8 @@
 #define ROSWRAPPER_HPP_
 
 #include <map>
+#include <thread>
+#include <std_msgs/msg/string.hpp>
 #include <tuple>
 #include <deque>
 #include <vector>
@@ -23,6 +25,7 @@
 #include <visualization_msgs/msg/marker.hpp>
 #include <geometry_msgs/msg/point.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
+#include <geometry_msgs/msg/pose_with_covariance_stamped.hpp>
 #include <visualization_msgs/msg/marker_array.hpp>
 #include <livox_ros_driver2/msg/custom_msg.hpp>
 #include <pcl_conversions/pcl_conversions.h>
@@ -54,6 +57,8 @@ public:
   void setESKF(ESKF::Ptr& eskf) { eskf_ = eskf;}
 
   void clear(){
+    path_.poses.clear();
+    last_path_point_ = BASIC::V3(0, 0, -100);
     lidar_buffer_.clear();
     imu_buffer_.clear();
     lidar_pushed_ = false;
@@ -77,12 +82,12 @@ public:
 
   void set_global_map(const BASIC::CloudPtr& global_map);
 
-  void set_initial_data(bool& flg_get_init_guess, bool flg_finish_init = false);
+  void set_initial_data();
 
   /// Optional GNSS prior feed for relocalization (relocalization.use_gnss).
   void set_gnss_data();
 
-  void load_backend_param(Backend& backend);
+  void load_backend_param(Backend& backend, bool localization_only = false);
 
   rclcpp::CallbackGroup::SharedPtr getSensorCallbackGroup() {
     return cb_sensor_;
@@ -104,6 +109,8 @@ private:
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr sub_gnss_;
 
   /// relocalization
+  rclcpp::Subscription<geometry_msgs::msg::PoseWithCovarianceStamped>::SharedPtr initial_pose_sub_;
+  bool gnss_has_heading_ = true;
   bool use_gnss_ = false;
   std::string gnss_topic_ = "/gnss/odom";
   bool print_pose_ = false;   /// publish.print_pose: echo the world pose to the terminal
@@ -119,6 +126,10 @@ private:
   nav_msgs::msg::Path path_;
   geometry_msgs::msg::PoseStamped msg2uav_;
   sensor_msgs::msg::PointCloud2 global_map_msg_;
+  rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr global_map_pub_;
+  rclcpp::TimerBase::SharedPtr global_map_timer_;
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr key_sub_;
+  std::jthread visualize_map_thread_;
   std::shared_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;
 
   BASIC::V3 last_path_point_ = BASIC::V3(0, 0, -100);

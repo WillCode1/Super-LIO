@@ -2,84 +2,43 @@
 #include "lio/super_lio_reloc.h"
 
 #include <chrono>
-#include <sys/resource.h>
-#include <tbb/parallel_for.h>
-#include <tbb/blocked_range.h>
-#include <tbb/concurrent_vector.h>
-#include <tbb/enumerable_thread_specific.h>
-
-#include <pcl/registration/icp.h>
-#include <pcl/registration/ndt.h>
-#include <pcl/kdtree/kdtree_flann.h>
-
+#include <cmath>
 
 using namespace BASIC;
 extern Backend backend;
 
 namespace LI2Sup{
 
-inline bool calc_plane_coeff(const int N, const std::array<V3, 5>& points, std::array<double, 4>& abcd)
-{
-  Eigen::Vector3d normvec;
-  if (N == 5) {
-    Eigen::Matrix<double, 5, 3> A;
-    Eigen::Matrix<double, 5, 1> b;
-    for (int j = 0; j < 5; j++) {
-      A.row(j) = points[j].cast<double>();
-      b(j) = -1.0;
-    }
-    normvec = A.colPivHouseholderQr().solve(b);
-  }
-  else {
-    Eigen::Matrix<double, 4, 3> A;
-    Eigen::Matrix<double, 4, 1> b;
-
-    for (int j = 0; j < N; j++) {
-      A.row(j) = points[j].cast<double>();
-      b(j) = -1.0;
-    }
-    normvec = A.colPivHouseholderQr().solve(b);
-  }
-
-  double n = normvec.norm();
-  if (n < 1e-6f) return false;
-
-  abcd[3] = 1.0 / n;
-  normvec *= abcd[3];
-  abcd[0] = normvec[0];
-  abcd[1] = normvec[1];
-  abcd[2] = normvec[2];
-  
-  for (int i = 0; i < N; ++i) {
-    const V3& p = points[i];
-    auto dist = abcd[0] * p(0) + abcd[1] * p(1) + abcd[2] * p(2) + abcd[3];
-    if (std::abs(dist) > 0.1) return false;
-  }
-  return true;
+SuperLIOReLoc::~SuperLIOReLoc() {
+  // The backend has static lifetime. Release its device buffers before CUDA
+  // runtime teardown, but never while a search still uses the global map.
+  if (reloc_future_.valid()) reloc_future_.wait();
+  backend.relocalization->bbs3d.bbs3d_ptr.reset();
 }
-
-
-inline bool compute_error(
-  const std::array<double, 4>& abcd, const V3& point, 
-  const float length, scalar& error)
-{
-  error = abcd[0] * point[0] + abcd[1] * point[1] + abcd[2] * point[2] + abcd[3];
-  return length > 81 * error * error;
-}
-
 
 void SuperLIOReLoc::init(){
   ivox_.reset(new OctVoxMapType(OctVoxMapType::Options{g_ivox_resolution, g_ivox_capacity}));
   kf_.reset(new ESKF());
   data_wrapper_->setESKF(kf_);
 
-  data_wrapper_->load_backend_param(backend);
+  data_wrapper_->load_backend_param(backend, true);
+  auto &node = *data_wrapper_;
+  lost_check_enabled_ = node.declare_parameter("lio.localization.lost_check_enable", lost_check_enabled_);
+  max_velocity_xy_ = node.declare_parameter("lio.localization.max_velocity_xy", max_velocity_xy_);
+  max_velocity_z_ = node.declare_parameter("lio.localization.max_velocity_z", max_velocity_z_);
+  velocity_fail_frames_ = node.declare_parameter<int>("lio.localization.velocity_fail_frames", velocity_fail_frames_);
+  min_match_ratio_ = node.declare_parameter("lio.localization.min_match_ratio", min_match_ratio_);
+  match_fail_frames_ = node.declare_parameter<int>("lio.localization.match_fail_frames", match_fail_frames_);
+  if (!std::isfinite(max_velocity_xy_) || max_velocity_xy_ <= 0 ||
+      !std::isfinite(max_velocity_z_) || max_velocity_z_ <= 0 ||
+      !(min_match_ratio_ >= 0 && min_match_ratio_ <= 1) ||
+      velocity_fail_frames_ < 1 || match_fail_frames_ < 1)
+    throw std::invalid_argument("lio.localization: expected positive speeds/frame counts and match ratio in [0,1]");
 
   scan_undistort_full_.reset(new PointCloudType());
   ds_undistort_.reset(new PointCloudType());
   world_pc_.reset(new PointCloudType());
   ds_world_.reset(new PointCloudType());
-  point_map_.reset(new PointCloudType());
   init_obs_data_.reset(new PointCloudType());
   
   points_world_v3_.reserve(21000);
@@ -89,334 +48,219 @@ void SuperLIOReLoc::init(){
 
   LOG(INFO) << GREEN << " ---> [SuperLIO]: initialized." << RESET;
 
-  auto start_time = std::chrono::high_resolution_clock::now();
-  SuperLIOReLoc::map_init();
-
   if (!backend.init_localization_mode())
-    LOG(WARNING) << YELLOW << " ---> [Relocalization] prior map not loaded; "
-                 << "relocalization is disabled until a prior map is provided." << RESET;
-  else if (backend.global_map && !backend.global_map->empty())
-  {
-    /// Localization MUST register against the same prior map that was used for
-    /// relocalization (official.map_path / globalmap.pcd). map_init() may have
-    /// injected the legacy frontend map (g_save_map_dir/g_map_name), so replace
-    /// whatever is in ivox_ unconditionally instead of only seeding when empty.
-    ivox_->clear();
-    point_map_->clear();
-    *point_map_ = *backend.global_map;
-    VV3 map_v3;
-    map_v3.reserve(point_map_->size());
-    for (const auto &p : *point_map_)
-      map_v3.emplace_back(p.x, p.y, p.z);
-    ivox_->insert(map_v3, true);
-    data_wrapper_->set_global_map(point_map_);
-    LOG(INFO) << GREEN << " ---> ivox_ seeded from the prior global map: "
-              << point_map_->size() << RESET;
-    ivox_->printInfo();
-  }
+    throw std::runtime_error("Cannot initialize localization prior map");
 
-  auto end_time = std::chrono::high_resolution_clock::now();
-  auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - start_time);
-  LOG(INFO) << GREEN << " ---> [SuperLIO]: Map init success. Time: " << duration.count() << " ms." << RESET;
+  // Both initialization and tracking must use the same map, even after a reset.
+  const auto &prior = backend.global_map;
+  VV3 map_v3;
+  map_v3.reserve(prior->size());
+  for (const auto &p : *prior)
+    if (p.getVector3fMap().allFinite()) map_v3.emplace_back(p.x, p.y, p.z);
+  ivox_->insert(map_v3, true);
+  data_wrapper_->set_global_map(prior);
+  if (g_save_map) point_map_.reset(new PointCloudType());
+  data_wrapper_->set_initial_data();
+  data_wrapper_->set_gnss_data();
+  state_fn_ = &SuperLIOReLoc::stateWaitKFInit;
+  LOG(INFO) << "Localization map ready: " << prior->size();
+}
 
+bool SuperLIOReLoc::map_init() {
+  // The prior has already been inserted once by init().
+  return backend.relocalization_ready;
+}
+
+void SuperLIOReLoc::resetWindow() {
+  imu_count_ = frame_count_ = 0;
+  mean_gyro_.setZero();
+  mean_acce_.setZero();
+  init_obs_data_->clear();
+}
+
+void SuperLIOReLoc::resetTracking() {
+  // Replacing the filter clears both prediction clocks, covariance, biases,
+  // velocities and previous IMU samples. Leave the prior map and matchers intact.
+  kf_ = std::make_shared<ESKF>();
+  data_wrapper_->setESKF(kf_);
+  data_wrapper_->clear();
+  backend.relocalization->clear_gnss_pose();
+  measures_ = MeasureGroup{};
+  propagate_states_.clear();
+  scan_undistort_full_->clear();
+  ds_undistort_->clear();
+  points_body_v3_.clear();
+  points_world_v3_.clear();
+  effect_knn_num_ = frame_num_ = 0;
+  xy_failures_ = z_failures_ = match_failures_ = 0;
+  update_delay_ = 100;
+  resetWindow();
   state_fn_ = &SuperLIOReLoc::stateWaitKFInit;
 }
 
-bool SuperLIOReLoc::process(){
-  /// While the background search runs, only poll its result. Skipping sync_measure
-  /// keeps the sensor callback fast; the buffered data is cleared once it succeeds.
-  if (reloc_inflight_)
-  {
+bool SuperLIOReLoc::AcceptObservation() {
+  // An empty normal equation is a missing match, not a numerical fault.
+  // With nonzero contributors UpdateObserve fails only on an invalid system/update.
+  if (!kf_->Finite() || (!observation_ok_ && matched_points_ > 0)) {
+    LOG(ERROR) << "Localization lost: invalid filter state or update; restarting relocalization";
+    resetTracking();
+    return false;
+  }
+
+  const auto state = kf_->GetSysState();
+  const auto total = ds_undistort_->size();
+  const double ratio = total ? static_cast<double>(matched_points_) / total : 0.;
+  const double xy = std::hypot(state.v.x(), state.v.y());
+  const double z = std::abs(state.v.z());
+  auto count = [](int &n, bool bad, int limit) {
+    if (!bad) n = 0;
+    else if (n < limit) ++n;
+  };
+  count(xy_failures_, xy > max_velocity_xy_, velocity_fail_frames_);
+  count(z_failures_, z > max_velocity_z_, velocity_fail_frames_);
+  count(match_failures_, ratio < min_match_ratio_, match_fail_frames_);
+
+  const char *reason = nullptr;
+  if (xy_failures_ >= velocity_fail_frames_) reason = "velocity_xy";
+  else if (z_failures_ >= velocity_fail_frames_) reason = "velocity_z";
+  else if (match_failures_ >= match_fail_frames_) reason = "low_match_ratio";
+
+  if (reason || xy_failures_ || z_failures_ || match_failures_ ||
+      frame_num_ % 10 == 0 || rcutils_logging_logger_is_enabled_for(
+          data_wrapper_->get_logger().get_name(), RCUTILS_LOG_SEVERITY_DEBUG)) {
+    LOG(INFO) << "LIO health: xy=" << xy << " vz=" << state.v.z()
+              << " match=" << ratio << " points=" << matched_points_ << "/" << total
+              << " bg=" << state.bg.norm() << " ba=" << state.ba.norm()
+              << " streaks=" << xy_failures_ << "," << z_failures_ << "," << match_failures_;
+  }
+  if (reason && lost_check_enabled_) {
+    LOG(ERROR) << "Localization lost: " << reason << " xy=" << xy << "/" << max_velocity_xy_
+               << " abs_z=" << z << "/" << max_velocity_z_ << " match=" << ratio << "/" << min_match_ratio_
+               << "; restarting relocalization";
+    resetTracking();
+    return false;
+  }
+  return true;
+}
+
+bool SuperLIOReLoc::process() {
+  if (reloc_inflight_) {
     (this->*state_fn_)();
-    if (reloc_inflight_)
-      return false;
+    return false;
+  }
+  const bool tracking = state_fn_ != &SuperLIOReLoc::stateWaitKFInit;
+  if (backend.relocalization->apply_pending_manual_pose(tracking)) {
+    if (tracking) resetTracking();
+    else resetWindow();
   }
   return SuperLIO::process();
 }
 
-
-bool SuperLIOReLoc::RunBackend(){
-  /// Localization mode: skip keyframe insertion, ScanContext and the GTSAM/iSAM2
-  /// factor graph entirely. The base stateProcess() interprets a false return as
-  /// "no backend correction" and calls UpdateMap() for the current scan instead.
-  static bool warned = false;
-  if (!warned)
-  {
-    warned = true;
-    LOG(INFO) << GREEN << " ---> [Relocalization] localization mode: mapping backend "
-              << "(keyframes / factor graph / loop closure) disabled." << RESET;
-  }
-  return false;
-}
-
-
-bool SuperLIOReLoc::map_init(){
-  static bool pcd_loaded = false;
-  if(pcd_loaded) return true;
-  pcd_loaded = true;
-
-  std::string map_name = g_save_map_dir + "/" + g_map_name;
-  bool loaded = true;
-
-  /// In localization mode the prior map (official.map_path/globalmap.pcd) is the
-  /// single source of truth. If it exists, do not load the legacy frontend map
-  /// (g_save_map_dir/g_map_name) at all: it would put a different map into ivox_.
-  const bool has_prior_map = !backend.globalmap_path.empty() && fs::exists(backend.globalmap_path);
-  if (has_prior_map)
-  {
-    LOG(INFO) << GREEN << " ---> Using prior map " << backend.globalmap_path
-              << " (legacy frontend map " << map_name << " ignored)." << RESET;
-    loaded = false;
-  }
-  else if(pcl::io::loadPCDFile<PointType>(map_name, *point_map_) == -1){
-    LOG(ERROR) << RED << " ---> Load frontend map failed. File: " << map_name
-               << " (the relocalization prior map will be used for ivox_ if available)" << RESET;
-    loaded = false;
-  } else {
-    std::vector<int> useless_indices;
-    pcl::removeNaNFromPointCloud(*point_map_, *point_map_, useless_indices);
-
-    VV3 point_map_v3;
-    point_map_v3.reserve(point_map_->size());
-    for(const auto& point: *point_map_){
-      V3 pt(point.x, point.y, point.z);
-      point_map_v3.push_back(pt);
-    }
-
-    ivox_->insert(point_map_v3);
-
-    LOG(INFO) << GREEN << " ---> Load map success. File: " << map_name << RESET;
-    LOG(INFO) << GREEN << " ---> Map size: " << point_map_->size() << RESET;
-    ivox_->printInfo();
-  }
-
-  /// Always create the ROS interfaces, otherwise /initialpose and GNSS are dead
-  /// whenever the frontend map happens to be missing.
-  data_wrapper_->set_global_map(point_map_);
-  data_wrapper_->set_initial_data(flg_get_init_guess_);
-  data_wrapper_->set_gnss_data();
-  return loaded;
-}
-
-
-bool SuperLIOReLoc::kf_init(){
-  const int need_init_frames = 10;
-  static int imu_cout = 0;
-  static int init_frame_count = 0;
-  static V3 mean_gyro = V3::Zero();
-  static V3 mean_acce = V3::Zero();
-
-  /// A previous relocalization is still running in the background. Poll it here;
-  /// never block the sensor callback. The heavy BBS3D/NDT/GICP work lives in the worker.
-  if (reloc_inflight_)
-  {
-    static auto last_heartbeat = std::chrono::steady_clock::now();
-    const auto now = std::chrono::steady_clock::now();
-    if (now - last_heartbeat > std::chrono::seconds(5))
-    {
-      last_heartbeat = now;
-      LOG(INFO) << YELLOW << " ---> relocalization still running in background..." << RESET;
-    }
-
+bool SuperLIOReLoc::kf_init() {
+  auto &reloc = *backend.relocalization;
+  if (reloc_inflight_) {
     if (reloc_future_.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready)
       return false;
-
-    RelocTaskResult result = reloc_future_.get();
+    const RelocTaskResult result = reloc_future_.get();
     reloc_inflight_ = false;
-
-    /// /initialpose arrived while the search was running: prefer the manual pose.
-    if (backend.relocalization->apply_pending_manual_pose())
-    {
-      LOG(WARNING) << YELLOW << " ---> Manual pose received during relocalization, "
-                   << "discarding the background result." << RESET;
-      imu_cout = 0;
-      init_frame_count = 0;
-      init_obs_data_->clear();
-      mean_gyro = V3::Zero();
-      mean_acce = V3::Zero();
+    data_wrapper_->clear();  // discard samples received during the search
+    if (reloc.apply_pending_manual_pose(true)) {
+      LOG(WARNING) << "New manual pose: discarding the background result";
+      resetWindow();
       return false;
     }
-
-    if (!result.ok)
-    {
-      LOG(WARNING) << RED << " ---> Relocalization failed, retrying with the next scan." << RESET;
-      /// Restart the stationary-window estimation as well: the robot may be moving
-      /// now, so keeping the running mean would corrupt the gravity prior.
-      imu_cout = 0;
-      init_frame_count = 0;
-      init_obs_data_->clear();
-      mean_gyro = V3::Zero();
-      mean_acce = V3::Zero();
+    if (!result.ok || !result.imu_pose.allFinite()) {
+      LOG(WARNING) << "Relocalization failed, waiting for a fresh window";
+      resetWindow();
       return false;
     }
-
-    LOG(INFO) << GREEN << " ---> Relocalization success, imu_pose:\n" << result.imu_pose << RESET;
 
     ESKF::Options options;
+    options.localization = true;
     options.gyro_var_ = g_imu_ng;
     options.acce_var_ = g_imu_na;
     options.bias_gyro_var_ = g_imu_nbg;
     options.bias_acce_var_ = g_imu_nba;
     options.num_iterations_ = g_kf_max_iterations;
     options.quit_eps_ = g_kf_quit_eps;
-
-    V3 ref_gravity(0, 0, - g_gravity_norm);
-    float imu_scale = g_gravity_norm / mean_acce.norm();
-    kf_->SetInitialConditions(options, mean_gyro, V3::Zero(), imu_scale, ref_gravity);
-
-    /// Inject the relocalization result as the filter's initial state.
+    kf_->SetInitialConditions(options, mean_gyro_, V3::Zero(), g_gravity_norm / mean_acce_.norm(),
+                              V3(0, 0, -g_gravity_norm));
     auto state = kf_->GetSysState();
     state.R = SO3(result.imu_pose.block<3, 3>(0, 0).cast<scalar>());
     state.p = result.imu_pose.block<3, 1>(0, 3).cast<scalar>();
-    state.timestamp = -1.0;
+    state.v.setZero();
+    state.timestamp = -1.;
     kf_->SetX(state);
-    sys_init_pose_ = kf_->GetSE3();
-
-    /// Drop data buffered while the background search was running.
-    data_wrapper_->clear();
-
-    {
-      /// ivox_ already holds the prior map: it must NOT be cleared here.
-      point_map_->clear();
-      point_map_.reset(new PointCloudType());
-      init_obs_data_->clear();
-      init_obs_data_ = nullptr;
-      data_wrapper_->set_initial_data(flg_get_init_guess_, true);
-    }
-
+    sys_init_pose_ = last_pose_ = kf_->GetSE3();
+    resetWindow();
+    LOG(INFO) << "Relocalization success, imu_pose:\n" << result.imu_pose;
     return true;
   }
 
-  /// Apply a manual pose queued by /initialpose before starting a new accumulation.
-  backend.relocalization->apply_pending_manual_pose();
-
-  /// get init guess from ROS topic.
-  if(flg_get_init_guess_){
-    imu_cout = 0;
-    init_frame_count = 0;
-    init_obs_data_->clear();
-    mean_gyro = V3::Zero();
-    mean_acce = V3::Zero();
-    flg_get_init_guess_ = false;
-    return false;
-  }
-
-  CloudPtr point_cloud_pcl = CloudPtr(new PointCloudType());
-  for(std::size_t i = 0; i < measures_.lidar.pc->size(); i++){
-    auto p = measures_.lidar.pc->points[i];
-    PointType point;
-    point.x = p.x;
-    point.y = p.y;
-    point.z = p.z;
-    point.intensity = p.intensity;
-    point_cloud_pcl->points.push_back(point);
-  }
-
-  if(init_frame_count < need_init_frames){
-    *init_obs_data_ += *point_cloud_pcl;
-  }
-  init_frame_count++;
-
-  for(auto& imu: measures_.imu){
-    imu_cout ++;
-    mean_gyro += (imu.gyr - mean_gyro) / imu_cout;
-    mean_acce += (imu.acc - mean_acce) / imu_cout;
-  }
-
-  if(imu_cout < 20){
-    return false;
-  }
-
-  if(init_frame_count < need_init_frames){
-    return false;
-  }
-
-  /// Never touch the relocalization backends before the prior map is loaded:
-  /// bnb3d / bbs3d are null otherwise and would crash.
-  if (!backend.relocalization_ready)
-  {
-    static bool warned_not_ready = false;
-    if (!warned_not_ready)
-    {
-      warned_not_ready = true;
-      LOG(ERROR) << RED << " ---> Prior map not loaded, relocalization unavailable. "
-                 << "Check official.map_path / globalmap.pcd." << RESET;
-    }
-    init_frame_count = 0;
-    init_obs_data_->clear();
-    return false;
-  }
-
-  /// Level the body frame with gravity. Yaw stays unknown and is searched over 360 deg.
-  V3 gravity = - mean_acce * g_gravity_norm / mean_acce.norm();
-  V3 ref_gravity(0, 0, - g_gravity_norm);
-  M3 init_rot = Quat::FromTwoVectors(gravity, ref_gravity).toRotationMatrix();
-  V3 n = init_rot.col(0);
-  double yaw = atan2(n(1), n(0));
-
-  M3 R_yaw_inv = Eigen::AngleAxis<scalar>(-yaw, V3::UnitZ()).toRotationMatrix(); 
-  M3 rot = R_yaw_inv * init_rot;
-
-  /// Shrink the BBS3D angular window with the gravity-aligned roll/pitch of the LIDAR frame,
-  /// so only yaw has to be exhausted. reset_rpy() is idempotent (it never mutates the base range).
-  if (backend.relocalization->algorithm_type == "bbs3d")
-  {
-    const M3 R_lidar = rot * g_lidar_imu.R_.matrix();
-    const M3D R_lidar_d = R_lidar.cast<double>();
-    const V3D rpy = EigenMath::RotationMatrix2RPY(R_lidar_d);
-    backend.relocalization->bbs3d.reset_rpy(V3D(rpy.x(), rpy.y(), 0.0));
-  }
-
-  /// Launch the heavy part (BBS3D -> BnB/NDT/GICP) on a worker thread. Copy the
-  /// scan so the worker never touches measures_ / init_obs_data_ while the sensor
-  /// callback keeps receiving data.
-  CloudPtr scan_copy(new PointCloudType(*init_obs_data_));
   const double lidar_time = measures_.lidar.end_time;
-  LOG(INFO) << YELLOW << " ---> RELOC start in background... obs_data size: " << scan_copy->size()
-            << ", prior map size: " << point_map_->size()
-            << ", algorithm_type: " << backend.relocalization->algorithm_type << RESET;
-  try
-  {
-    reloc_future_ = std::async(std::launch::async, [this, scan_copy, lidar_time]() {
+  if (reloc.algorithm_type == "manually_set" && !reloc.has_manual_pose() &&
+      !reloc.has_recent_gnss(lidar_time)) {
+    if (frame_count_) resetWindow();
+    return false;
+  }
+  if (!measures_.lidar.pc || measures_.lidar.pc->empty() || measures_.imu.empty()) return false;
+  for (const auto &imu : measures_.imu) {
+    if (!imu.acc.allFinite() || !imu.gyr.allFinite()) continue;
+    ++imu_count_;
+    mean_gyro_ += (imu.gyr - mean_gyro_) / imu_count_;
+    mean_acce_ += (imu.acc - mean_acce_) / imu_count_;
+  }
+  for (const auto &p : *measures_.lidar.pc)
+    init_obs_data_->emplace_back(p.x, p.y, p.z, p.intensity);
+  if (++frame_count_ < reloc.accumulate_frames) return false;
+  if (!imu_count_ || !(mean_acce_.norm() > 1e-6) || !mean_acce_.allFinite() || !mean_gyro_.allFinite()) {
+    resetWindow();
+    return false;
+  }
+
+  const M3 aligned = Quat::FromTwoVectors(mean_acce_.normalized(), V3::UnitZ()).toRotationMatrix();
+  const scalar yaw = std::atan2(aligned(1, 0), aligned(0, 0));
+  const M3 rot = Eigen::AngleAxis<scalar>(-yaw, V3::UnitZ()) * aligned;
+  reloc.update_imu_tilt(EigenMath::RotationMatrix2RPY(M3D(rot.cast<double>())));
+  if (reloc.algorithm_type == "bbs3d") {
+    const M3D lidar_rot = (rot * g_lidar_imu.R_.matrix()).cast<double>();
+    const V3D rpy = EigenMath::RotationMatrix2RPY(lidar_rot);
+    reloc.bbs3d.reset_rpy(V3D(rpy.x(), rpy.y(), 0.));
+  }
+
+  // The worker owns this cloud. No callbacks touch its pose seed or IMU means.
+  CloudPtr scan(new PointCloudType());
+  scan.swap(init_obs_data_);
+  LOG(INFO) << "RELOC start frames=" << frame_count_ << " points=" << scan->size();
+  try {
+    reloc_future_ = std::async(std::launch::async, [scan, lidar_time]() {
       RelocTaskResult r;
-      try
-      {
-        r.ok = backend.run_relocalization(scan_copy, lidar_time, r.imu_pose);
-      }
-      catch (const std::exception &e)
-      {
-        LOG_ERROR("relocalization worker threw: %s", e.what());
-        r.ok = false;
+      try {
+        r.ok = backend.run_relocalization(scan, lidar_time, r.imu_pose);
+      } catch (const std::exception &e) {
+        LOG(ERROR) << "Relocalization worker: " << e.what();
       }
       return r;
     });
+    reloc_inflight_ = true;
+  } catch (const std::exception &e) {
+    LOG(ERROR) << "Cannot start relocalization: " << e.what();
+    resetWindow();
   }
-  catch (const std::exception &e)
-  {
-    LOG_ERROR("Failed to start relocalization worker: %s", e.what());
-    return false;
-  }
-  reloc_inflight_ = true;
-
-  /// Prepare a fresh accumulation window in case this attempt fails.
-  init_frame_count = 0;
-  init_obs_data_->clear();
   return false;
 }
-
 
 void SuperLIOReLoc::UpdateMap() {
   if(!g_update_map) return;
   
-  static int __update_delay = 100;
-  if(__update_delay > 0){
-    __update_delay--;
-    std::cout << "Update map Delay: " << 100 - __update_delay << " %" << std::endl;
+  if(update_delay_ > 0){
+    update_delay_--;
+    std::cout << "Update map Delay: " << 100 - update_delay_ << " %" << std::endl;
     return;
   }
 
   const size_t ptsize = ds_undistort_->size();
-  if (ptsize == 0) return;
+  if (ptsize == 0 || ptsize > std::size(effect_mask_) || !kf_->Finite() || kf_->GetTime() < 0) return;
   
   last_pose_ = kf_->GetSE3();
   points_world_v3_.resize(ptsize);
@@ -435,8 +279,9 @@ void SuperLIOReLoc::UpdateMap() {
 
 
 void SuperLIOReLoc::Output() {
+  if (!kf_->Finite() || kf_->GetTime() < 0) return;
   auto state = kf_->GetNavState();
-  data_wrapper_->pub_odom(state);  
+  data_wrapper_->pub_odom(state);
 
   Eigen::Matrix4f transformation = Eigen::Matrix4f::Identity();
   transformation.block<3, 3>(0, 0) = state.R.R_.cast<float>();
