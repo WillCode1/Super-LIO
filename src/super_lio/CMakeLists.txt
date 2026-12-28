@@ -149,26 +149,6 @@ target_link_libraries(relocation_node
   ${cpp_typesupport_target}
 )
 
-# ROS overlays may export an incompatible GTSAM with the same SONAME.
-# Give only these nodes a private RPATH ahead of LD_LIBRARY_PATH.
-get_target_property(gtsam_type gtsam TYPE)
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND gtsam_type STREQUAL "SHARED_LIBRARY")
-  set(gtsam_runtime "${CMAKE_CURRENT_BINARY_DIR}/gtsam_runtime")
-  add_custom_target(super_lio_gtsam_runtime
-    COMMAND ${CMAKE_COMMAND} -E make_directory "${gtsam_runtime}"
-    COMMAND ${CMAKE_COMMAND} -E create_symlink
-      "$<TARGET_FILE:gtsam>" "${gtsam_runtime}/$<TARGET_SONAME_FILE_NAME:gtsam>"
-    VERBATIM)
-  foreach(node relocation_node super_lio_node)
-    add_dependencies(${node} super_lio_gtsam_runtime)
-    set_target_properties(${node} PROPERTIES
-      LINK_FLAGS "-Wl,--disable-new-dtags"
-      BUILD_RPATH "${gtsam_runtime}"
-      INSTALL_RPATH "$ORIGIN/gtsam_runtime")
-  endforeach()
-  install(DIRECTORY "${gtsam_runtime}" DESTINATION lib/${PROJECT_NAME})
-endif()
-
 add_executable(status_switch src/apps/status_switch.cpp)
 ament_target_dependencies(status_switch rclcpp std_msgs)
 
