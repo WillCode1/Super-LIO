@@ -64,7 +64,7 @@
       loop_closure_interval: 300
       loop_closure_enable_flag: true
       loop_keyframe_num_thld: 50
-      loop_closure_search_radius: 15.
+      loop_closure_search_radius: 5.
       loop_closure_keyframe_interval: 100
       keyframe_search_num: 20
       loop_closure_fitness_use_adaptability: false
@@ -79,7 +79,7 @@
       gtsam_ground_constraint_enable: false
       update_height: false
       add_height_factor_threshold: 0.2
-      loop_closure_height_thld: 3.
+      loop_closure_height_thld: 0.6
 
       # lidar -> gnss
       extrinsic_gnss_T: [ 0., 0., 0. ]
